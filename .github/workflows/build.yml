@@ -294,9 +294,10 @@ jobs:
           # on a closed pipe when grepped with -q directly.
           nm "$NCURSES_PREFIX/lib/libncursesw.a" | grep setcchar > ncurses-syms.txt
           cat ncurses-syms.txt
-          # System iconv is the only dynamic link tig needs on macOS; the link
-          # probe below is the hard check that -liconv resolves.
-          ls /usr/lib/libiconv*
+          # libiconv lives in the dyld shared cache (no file under /usr/lib
+          # since macOS 13), resolved at link time via the SDK tbd stub; the
+          # link probe below is the hard check that -liconv works.
+          # https://github.com/Netatalk/netatalk/issues/343
           git --version
           # Link probe: proves the archive resolves standalone (a termlib-style
           # split would surface as undefined setupterm/tinfo symbols here).
