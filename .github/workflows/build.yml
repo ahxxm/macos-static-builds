@@ -301,8 +301,12 @@ jobs:
           git --version
           # Link probe: proves the archive resolves standalone (a termlib-style
           # split would surface as undefined setupterm/tinfo symbols here).
-          echo 'int main(void){initscr();endwin();return 0;}' > ncurses-probe.c
-          clang ncurses-probe.c "$NCURSES_PREFIX/lib/libncursesw.a" -liconv -o ncurses-probe
+          cat > ncurses-probe.c <<EOF
+          #include <ncursesw/curses.h>
+          int main(void) { initscr(); endwin(); return 0; }
+          EOF
+          clang ncurses-probe.c -I"$NCURSES_PREFIX/include" \
+            "$NCURSES_PREFIX/lib/libncursesw.a" -liconv -o ncurses-probe
 
       - name: Clone tig
         run: |
