@@ -364,6 +364,7 @@ jobs:
         env:
           VERSION: ${{ needs.pins.outputs.tig_ref }}
         run: |
+          ROOT="$PWD"
           mkdir -p dist/tig
           cp tig/src/tig dist/tig/tig
           chmod +x dist/tig/tig
@@ -383,11 +384,11 @@ jobs:
           git -c user.name=t -c user.email=t@example.com commit -qm "ci smoke" --allow-empty
           # || true: Actions runs bash -e, and script propagates tig's exit
           # code; let the assertions below report instead of aborting early.
-          ( sleep 2; printf 'q' ) | TERM=xterm-256color script -q /dev/null "$OLDPWD/dist/tig/tig" > smoke.out 2>&1 || true
+          ( sleep 2; printf 'q' ) | TERM=xterm-256color script -q /dev/null "$ROOT/dist/tig/tig" > smoke.out 2>&1 || true
           cat -v smoke.out | head -5
           test -z "$(grep -a 'cannot initialize terminal type' smoke.out)"
           test "$(grep -ac 'ci smoke' smoke.out)" -gt 0
-          cd "$OLDPWD"
+          cd "$ROOT"
           (cd dist/tig && zip -q "../tig-${VERSION}.zip" tig)
           ls -la dist/*.zip
 
