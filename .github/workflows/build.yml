@@ -305,7 +305,7 @@ jobs:
             set -a; . ./versions.env; set +a
             curl -fsSL -o ncurses.tar.gz "https://invisible-island.net/archives/ncurses/ncurses-${NCURSES_REF}.tar.gz" \
               || curl -fsSL -o ncurses.tar.gz "https://ftp.gnu.org/pub/gnu/ncurses/ncurses-${NCURSES_REF}.tar.gz"
-            mkdir ncurses/src && tar -xzf ncurses.tar.gz -C ncurses/src --strip-components 1
+            mkdir -p ncurses/src && tar -xzf ncurses.tar.gz -C ncurses/src --strip-components 1
             cd ncurses/src
             ./configure --prefix="$PWD/../out" \
               --without-shared --with-normal \
