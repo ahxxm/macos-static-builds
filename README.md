@@ -4,6 +4,7 @@ Static `macos-arm64` builds of:
 
 - mozjpeg `cjpeg`
 - jpegli `cjpegli` and `djpegli`
+- `tig`: static link with static ncurses
 
 ## Known limits
 
