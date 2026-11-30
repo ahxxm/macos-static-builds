@@ -381,7 +381,9 @@ jobs:
           rm -rf smoke && mkdir smoke && cd smoke
           git init -q
           git -c user.name=t -c user.email=t@example.com commit -qm "ci smoke" --allow-empty
-          ( sleep 2; printf 'q' ) | script -q /dev/null "$OLDPWD/dist/tig/tig" > smoke.out 2>&1
+          # || true: Actions runs bash -e, and script propagates tig's exit
+          # code; let the assertions below report instead of aborting early.
+          ( sleep 2; printf 'q' ) | TERM=xterm-256color script -q /dev/null "$OLDPWD/dist/tig/tig" > smoke.out 2>&1 || true
           cat -v smoke.out | head -5
           test -z "$(grep -a 'cannot initialize terminal type' smoke.out)"
           test "$(grep -ac 'ci smoke' smoke.out)" -gt 0
