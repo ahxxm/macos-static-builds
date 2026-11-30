@@ -11,6 +11,9 @@ on:
       jpegli_ref:
         description: "jpegli branch, tag, or commit"
         required: true
+      tig_ref:
+        description: "tig branch, tag, or commit"
+        required: true
 
 permissions:
   contents: read
@@ -30,6 +33,7 @@ jobs:
     outputs:
       mozjpeg_ref: ${{ steps.resolve.outputs.mozjpeg_ref }}
       jpegli_ref: ${{ steps.resolve.outputs.jpegli_ref }}
+      tig_ref: ${{ steps.resolve.outputs.tig_ref }}
     steps:
       - uses: actions/checkout@v7
 
@@ -38,10 +42,12 @@ jobs:
         env:
           MOZJPEG_OVERRIDE: ${{ inputs.mozjpeg_ref }}
           JPEGLI_OVERRIDE: ${{ inputs.jpegli_ref }}
+          TIG_OVERRIDE: ${{ inputs.tig_ref }}
         run: |
           set -a; . ./versions.env; set +a
           echo "mozjpeg_ref=${MOZJPEG_OVERRIDE:-$MOZJPEG_REF}" >> "$GITHUB_OUTPUT"
           echo "jpegli_ref=${JPEGLI_OVERRIDE:-$JPEGLI_REF}" >> "$GITHUB_OUTPUT"
+          echo "tig_ref=${TIG_OVERRIDE:-$TIG_REF}" >> "$GITHUB_OUTPUT"
 
   mozjpeg:
     name: mozjpeg cjpeg (macos-arm64)
@@ -257,3 +263,100 @@ jobs:
           YEAR=$(date -u +%Y)
           gh release view "$YEAR" >/dev/null 2>&1 || gh release create "$YEAR" --title "$YEAR" --generate-notes || true
           gh release upload "$YEAR" dist/cjpegli-*.zip dist/djpegli-*.zip --clobber
+
+  tig:
+    name: tig (macos-arm64)
+    needs: pins
+    runs-on: macos-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check runner is arm64
+        run: test "$(uname -m)" = "arm64"
+
+      # The only brew package tig needs. C compiler, make and git ship with the
+      # runner; tig itself shells out to the git on PATH at runtime.
+      - name: Install build tools
+        run: brew install ncurses
+
+      # Fail fast with a clear message before compiling, in case a future
+      # Homebrew ncurses drops static archives or wide-char support.
+      - name: Pre-flight checks
+        run: |
+          NCURSES_PREFIX=$(brew --prefix ncurses)
+          ls "$NCURSES_PREFIX"/lib/*.a
+          test -f "$NCURSES_PREFIX/lib/libncursesw.a"
+          # Wide-char symbols must be in the archive; ncursesw is what makes
+          # UTF-8 render correctly.
+          nm "$NCURSES_PREFIX/lib/libncursesw.a" | grep -q setcchar
+          # System iconv is the only dynamic link tig needs on macOS.
+          test -f /usr/lib/libiconv.dylib
+          git --version
+          # Link probe: proves the archive resolves standalone (a termlib-style
+          # split would surface as undefined setupterm/tinfo symbols here).
+          echo 'int main(void){initscr();endwin();return 0;}' > ncurses-probe.c
+          clang ncurses-probe.c "$NCURSES_PREFIX/lib/libncursesw.a" -liconv -o ncurses-probe
+
+      - name: Clone tig
+        run: |
+          git clone --depth 1 https://github.com/jonas/tig tig
+          cd tig
+          git fetch --depth 1 origin "${{ needs.pins.outputs.tig_ref }}"
+          git checkout FETCH_HEAD
+
+      # Plain make with our own config.make instead of autotools: overriding
+      # LDLIBS/CPPFLAGS after contrib/config.make-Darwin gives full control
+      # over which libraries get linked, without needing autoconf.
+      - name: Configure
+        run: |
+          NCURSES_PREFIX=$(brew --prefix ncurses)
+          cat > tig/config.make <<EOF
+          # Static Homebrew ncurses archive; libiconv stays a system dylib.
+          CPPFLAGS = -DHAVE_NCURSESW_CURSES_H -I${NCURSES_PREFIX}/include
+          LDLIBS = ${NCURSES_PREFIX}/lib/libncursesw.a -liconv
+          EOF
+          cat tig/config.make
+
+      - name: Build tig
+        run: make -C tig src/tig
+
+      - name: Stage and verify tig
+        env:
+          VERSION: ${{ needs.pins.outputs.tig_ref }}
+        run: |
+          mkdir -p dist/tig
+          cp tig/src/tig dist/tig/tig
+          chmod +x dist/tig/tig
+          codesign --force --sign - dist/tig/tig
+          file dist/tig/tig
+          lipo -info dist/tig/tig
+          otool -L dist/tig/tig
+          if otool -L dist/tig/tig | grep '\.dylib' | grep -vE '/usr/lib/'; then
+            echo "FAIL: non-system dynamic library linked" >&2
+            exit 1
+          fi
+          dist/tig/tig --version
+          (cd dist/tig && zip -q "../tig-${VERSION}.zip" tig)
+          ls -la dist/*.zip
+
+      - name: Upload tig
+        uses: actions/upload-artifact@v7
+        with:
+          name: tig-macos-arm64
+          path: dist/tig-*.zip
+          if-no-files-found: error
+          compression-level: 0
+
+      # Upserts the zip into the release named for the current year.
+      - name: Publish to current-year release
+        if: ${{ github.event_name != 'pull_request' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          YEAR=$(date -u +%Y)
+          gh release view "$YEAR" >/dev/null 2>&1 || gh release create "$YEAR" --title "$YEAR" --generate-notes || true
+          gh release upload "$YEAR" dist/tig-*.zip --clobber
