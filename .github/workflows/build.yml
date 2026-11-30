@@ -387,6 +387,7 @@ jobs:
           cat -v smoke.out | head -5
           test -z "$(grep -a 'cannot initialize terminal type' smoke.out)"
           test "$(grep -ac 'ci smoke' smoke.out)" -gt 0
+          cd "$OLDPWD"
           (cd dist/tig && zip -q "../tig-${VERSION}.zip" tig)
           ls -la dist/*.zip
 
