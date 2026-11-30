@@ -290,8 +290,10 @@ jobs:
           ls "$NCURSES_PREFIX"/lib/*.a
           test -f "$NCURSES_PREFIX/lib/libncursesw.a"
           # Wide-char symbols must be in the archive; ncursesw is what makes
-          # UTF-8 render correctly.
-          nm "$NCURSES_PREFIX/lib/libncursesw.a" | grep -q setcchar
+          # UTF-8 render correctly. nm output goes through a file: LLVM nm dies
+          # on a closed pipe when grepped with -q directly.
+          nm "$NCURSES_PREFIX/lib/libncursesw.a" | grep setcchar > ncurses-syms.txt
+          cat ncurses-syms.txt
           # System iconv is the only dynamic link tig needs on macOS.
           test -f /usr/lib/libiconv.dylib
           git --version
