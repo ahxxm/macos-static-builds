@@ -11,6 +11,9 @@ on:
       jpegli_ref:
         description: "jpegli branch, tag, or commit"
         required: true
+      tig_ref:
+        description: "tig branch, tag, or commit"
+        required: true
 
 permissions:
   contents: read
@@ -30,6 +33,7 @@ jobs:
     outputs:
       mozjpeg_ref: ${{ steps.resolve.outputs.mozjpeg_ref }}
       jpegli_ref: ${{ steps.resolve.outputs.jpegli_ref }}
+      tig_ref: ${{ steps.resolve.outputs.tig_ref }}
     steps:
       - uses: actions/checkout@v7
 
@@ -38,10 +42,12 @@ jobs:
         env:
           MOZJPEG_OVERRIDE: ${{ inputs.mozjpeg_ref }}
           JPEGLI_OVERRIDE: ${{ inputs.jpegli_ref }}
+          TIG_OVERRIDE: ${{ inputs.tig_ref }}
         run: |
           set -a; . ./versions.env; set +a
           echo "mozjpeg_ref=${MOZJPEG_OVERRIDE:-$MOZJPEG_REF}" >> "$GITHUB_OUTPUT"
           echo "jpegli_ref=${JPEGLI_OVERRIDE:-$JPEGLI_REF}" >> "$GITHUB_OUTPUT"
+          echo "tig_ref=${TIG_OVERRIDE:-$TIG_REF}" >> "$GITHUB_OUTPUT"
 
   mozjpeg:
     name: mozjpeg cjpeg (macos-arm64)
@@ -257,3 +263,150 @@ jobs:
           YEAR=$(date -u +%Y)
           gh release view "$YEAR" >/dev/null 2>&1 || gh release create "$YEAR" --title "$YEAR" --generate-notes || true
           gh release upload "$YEAR" dist/cjpegli-*.zip dist/djpegli-*.zip --clobber
+
+  tig:
+    name: tig (macos-arm64)
+    needs: pins
+    runs-on: macos-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check runner is arm64
+        run: test "$(uname -m)" = "arm64"
+
+      # The binary reads Apple's terminfo db at runtime (the ncurses compiled-in
+      # search list points there, see the ncurses build below); assert it in
+      # every run so a future macOS that drops /usr/share/terminfo fails loudly
+      # here instead of shipping a tig that cannot start.
+      - name: Pre-flight checks
+        run: test -d /usr/share/terminfo
+
+      # Homebrew ncurses is unusable for a distributable binary: it bakes
+      # /opt/homebrew/Cellar/<ver>/share/terminfo into the archive and ncurses
+      # does not fall back to /usr/share/terminfo, so tig would only start on
+      # machines with that exact keg. Building our own static widec ncurses
+      # keeps the single-brew-free build and lets us pin the terminfo search
+      # path. Cache keyed on versions.env so a pin bump rebuilds.
+      - name: Restore ncurses build
+        uses: actions/cache@v6
+        with:
+          path: ncurses/out
+          key: ncurses-static-${{ hashFiles('versions.env') }}-${{ hashFiles('.github/workflows/build.yml') }}
+          restore-keys: ncurses-static-
+
+      - name: Build ncurses
+        run: |
+          if test -f ncurses/out/lib/libncursesw.a; then
+            echo "cache hit"
+          else
+            set -a; . ./versions.env; set +a
+            curl -fsSL -o ncurses.tar.gz "https://invisible-island.net/archives/ncurses/ncurses-${NCURSES_REF}.tar.gz" \
+              || curl -fsSL -o ncurses.tar.gz "https://ftp.gnu.org/pub/gnu/ncurses/ncurses-${NCURSES_REF}.tar.gz"
+            mkdir -p ncurses/src && tar -xzf ncurses.tar.gz -C ncurses/src --strip-components 1
+            cd ncurses/src
+            ./configure --prefix="$PWD/../out" \
+              --without-shared --with-normal \
+              --enable-widec \
+              --without-ada --without-cxx \
+              --without-progs --without-tests \
+              --with-default-terminfo-dir=/usr/share/terminfo \
+              --with-terminfo-dirs=/usr/share/terminfo:/etc/terminfo
+            make -j"$(sysctl -n hw.ncpu)"
+            make install.libs
+          fi
+
+      # libiconv lives in the dyld shared cache (no file under /usr/lib since
+      # macOS 13), resolved at link time via the SDK tbd stub.
+      # https://github.com/Netatalk/netatalk/issues/343
+      - name: Link probe
+        run: |
+          NCURSES_PREFIX="$PWD/ncurses/out"
+          # Wide-char symbols must be in the archive; ncursesw is what makes
+          # UTF-8 render correctly. nm output goes through a file: LLVM nm dies
+          # on a closed pipe when grepped with -q directly.
+          nm "$NCURSES_PREFIX/lib/libncursesw.a" | grep setcchar > ncurses-syms.txt
+          cat ncurses-syms.txt
+          # Proves the archive resolves standalone; a termlib-style split would
+          # surface as undefined setupterm/tinfo symbols here.
+          cat > ncurses-probe.c <<EOF
+          #include <ncursesw/curses.h>
+          int main(void) { initscr(); endwin(); return 0; }
+          EOF
+          clang ncurses-probe.c -I"$NCURSES_PREFIX/include" \
+            "$NCURSES_PREFIX/lib/libncursesw.a" -liconv -o ncurses-probe
+
+      - name: Clone tig
+        run: |
+          git clone --depth 1 https://github.com/jonas/tig tig
+          cd tig
+          git fetch --depth 1 origin "${{ needs.pins.outputs.tig_ref }}"
+          git checkout FETCH_HEAD
+
+      # Plain make with our own config.make instead of autotools: overriding
+      # LDLIBS/CPPFLAGS after contrib/config.make-Darwin gives full control
+      # over which libraries get linked, without needing autoconf.
+      - name: Configure
+        run: |
+          NCURSES_PREFIX="$PWD/ncurses/out"
+          cat > tig/config.make <<EOF
+          CPPFLAGS = -DHAVE_NCURSESW_CURSES_H -I${NCURSES_PREFIX}/include
+          LDLIBS = ${NCURSES_PREFIX}/lib/libncursesw.a -liconv
+          EOF
+          cat tig/config.make
+
+      - name: Build tig
+        run: make -C tig src/tig
+
+      - name: Stage and verify tig
+        env:
+          VERSION: ${{ needs.pins.outputs.tig_ref }}
+        run: |
+          ROOT="$PWD"
+          mkdir -p dist/tig
+          cp tig/src/tig dist/tig/tig
+          chmod +x dist/tig/tig
+          codesign --force --sign - dist/tig/tig
+          file dist/tig/tig
+          lipo -info dist/tig/tig
+          otool -L dist/tig/tig
+          if otool -L dist/tig/tig | grep '\.dylib' | grep -vE '/usr/lib/'; then
+            echo "FAIL: non-system dynamic library linked" >&2
+            exit 1
+          fi
+          dist/tig/tig --version
+          # Smoke test in a pty: proves terminfo resolution (no TERMINFO env),
+          # wide-char rendering and basic usability on the actual runner OS.
+          rm -rf smoke && mkdir smoke && cd smoke
+          git init -q
+          git -c user.name=t -c user.email=t@example.com commit -qm "ci smoke" --allow-empty
+          # || true: Actions runs bash -e, and script propagates tig's exit
+          # code; let the assertions below report instead of aborting early.
+          ( sleep 2; printf 'q' ) | TERM=xterm-256color script -q /dev/null "$ROOT/dist/tig/tig" > smoke.out 2>&1 || true
+          cat -v smoke.out | head -5
+          test -z "$(grep -a 'cannot initialize terminal type' smoke.out)"
+          test "$(grep -ac 'ci smoke' smoke.out)" -gt 0
+          cd "$ROOT"
+          (cd dist/tig && zip -q "../tig-${VERSION}.zip" tig)
+          ls -la dist/*.zip
+
+      - name: Upload tig
+        uses: actions/upload-artifact@v7
+        with:
+          name: tig-macos-arm64
+          path: dist/tig-*.zip
+          if-no-files-found: error
+          compression-level: 0
+
+      # Upserts the zip into the release named for the current year.
+      - name: Publish to current-year release
+        if: ${{ github.event_name != 'pull_request' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          YEAR=$(date -u +%Y)
+          gh release view "$YEAR" >/dev/null 2>&1 || gh release create "$YEAR" --title "$YEAR" --generate-notes || true
+          gh release upload "$YEAR" dist/tig-*.zip --clobber

@@ -69,7 +69,7 @@ jobs:
           # once it has diverged.
           git -c user.name="github-actions[bot]" \
               -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
-              commit -am "bump pins: mozjpeg ${OLD_MOZJPEG} -> ${NEW_MOZJPEG}, jpegli ${OLD_JPEGLI:0:7} -> ${NEW_JPEGLI:0:7}"
+              commit -am "bump pins: mozjpeg ${OLD_MOZJPEG} -> ${NEW_MOZJPEG}, jpegli ${OLD_JPEGLI:0:7} -> ${NEW_JPEGLI:0:7}, tig ${OLD_TIG} -> ${NEW_TIG}"
           git push --force origin "HEAD:refs/heads/${branch}"
 
           cat > body.md <<EOF
@@ -79,9 +79,11 @@ jobs:
           |---|---|---|
           | mozjpeg | \`${OLD_MOZJPEG}\` | \`${NEW_MOZJPEG}\` |
           | jpegli | \`${OLD_JPEGLI:0:7}\` | \`${NEW_JPEGLI:0:7}\` |
+          | tig | \`${OLD_TIG}\` | \`${NEW_TIG}\` |
 
           mozjpeg: https://github.com/mozilla/mozjpeg/compare/${OLD_MOZJPEG}...${NEW_MOZJPEG}
           jpegli: https://github.com/google/jpegli/compare/${OLD_JPEGLI}...${NEW_JPEGLI}
+          tig: https://github.com/jonas/tig/compare/${OLD_TIG}...${NEW_TIG}
           EOF
 
           open_pr=$(gh pr list --head "$branch" --state open --json number --jq '.[0].number')
