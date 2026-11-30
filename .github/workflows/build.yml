@@ -277,30 +277,60 @@ jobs:
       - name: Check runner is arm64
         run: test "$(uname -m)" = "arm64"
 
-      # The only brew package tig needs. C compiler, make and git ship with the
-      # runner; tig itself shells out to the git on PATH at runtime.
-      - name: Install build tools
-        run: brew install ncurses
-
-      # Fail fast with a clear message before compiling, in case a future
-      # Homebrew ncurses drops static archives or wide-char support.
+      # The binary reads Apple's terminfo db at runtime (the ncurses compiled-in
+      # search list points there, see the ncurses build below); assert it in
+      # every run so a future macOS that drops /usr/share/terminfo fails loudly
+      # here instead of shipping a tig that cannot start.
       - name: Pre-flight checks
+        run: test -d /usr/share/terminfo
+
+      # Homebrew ncurses is unusable for a distributable binary: it bakes
+      # /opt/homebrew/Cellar/<ver>/share/terminfo into the archive and ncurses
+      # does not fall back to /usr/share/terminfo, so tig would only start on
+      # machines with that exact keg. Building our own static widec ncurses
+      # keeps the single-brew-free build and lets us pin the terminfo search
+      # path. Cache keyed on versions.env so a pin bump rebuilds.
+      - name: Restore ncurses build
+        uses: actions/cache@v6
+        with:
+          path: ncurses/out
+          key: ncurses-static-${{ hashFiles('versions.env') }}-${{ hashFiles('.github/workflows/build.yml') }}
+          restore-keys: ncurses-static-
+
+      - name: Build ncurses
         run: |
-          NCURSES_PREFIX=$(brew --prefix ncurses)
-          ls "$NCURSES_PREFIX"/lib/*.a
-          test -f "$NCURSES_PREFIX/lib/libncursesw.a"
+          if test -f ncurses/out/lib/libncursesw.a; then
+            echo "cache hit"
+          else
+            set -a; . ./versions.env; set +a
+            curl -fsSL -o ncurses.tar.gz "https://invisible-island.net/archives/ncurses/ncurses-${NCURSES_REF}.tar.gz" \
+              || curl -fsSL -o ncurses.tar.gz "https://ftp.gnu.org/pub/gnu/ncurses/ncurses-${NCURSES_REF}.tar.gz"
+            mkdir ncurses/src && tar -xzf ncurses.tar.gz -C ncurses/src --strip-components 1
+            cd ncurses/src
+            ./configure --prefix="$PWD/../out" \
+              --without-shared --with-normal \
+              --enable-widec \
+              --without-ada --without-cxx \
+              --without-progs --without-tests \
+              --with-default-terminfo-dir=/usr/share/terminfo \
+              --with-terminfo-dirs=/usr/share/terminfo:/etc/terminfo
+            make -j"$(sysctl -n hw.ncpu)"
+            make install.libs
+          fi
+
+      # libiconv lives in the dyld shared cache (no file under /usr/lib since
+      # macOS 13), resolved at link time via the SDK tbd stub.
+      # https://github.com/Netatalk/netatalk/issues/343
+      - name: Link probe
+        run: |
+          NCURSES_PREFIX="$PWD/ncurses/out"
           # Wide-char symbols must be in the archive; ncursesw is what makes
           # UTF-8 render correctly. nm output goes through a file: LLVM nm dies
           # on a closed pipe when grepped with -q directly.
           nm "$NCURSES_PREFIX/lib/libncursesw.a" | grep setcchar > ncurses-syms.txt
           cat ncurses-syms.txt
-          # libiconv lives in the dyld shared cache (no file under /usr/lib
-          # since macOS 13), resolved at link time via the SDK tbd stub; the
-          # link probe below is the hard check that -liconv works.
-          # https://github.com/Netatalk/netatalk/issues/343
-          git --version
-          # Link probe: proves the archive resolves standalone (a termlib-style
-          # split would surface as undefined setupterm/tinfo symbols here).
+          # Proves the archive resolves standalone; a termlib-style split would
+          # surface as undefined setupterm/tinfo symbols here.
           cat > ncurses-probe.c <<EOF
           #include <ncursesw/curses.h>
           int main(void) { initscr(); endwin(); return 0; }
@@ -320,9 +350,8 @@ jobs:
       # over which libraries get linked, without needing autoconf.
       - name: Configure
         run: |
-          NCURSES_PREFIX=$(brew --prefix ncurses)
+          NCURSES_PREFIX="$PWD/ncurses/out"
           cat > tig/config.make <<EOF
-          # Static Homebrew ncurses archive; libiconv stays a system dylib.
           CPPFLAGS = -DHAVE_NCURSESW_CURSES_H -I${NCURSES_PREFIX}/include
           LDLIBS = ${NCURSES_PREFIX}/lib/libncursesw.a -liconv
           EOF
@@ -347,6 +376,15 @@ jobs:
             exit 1
           fi
           dist/tig/tig --version
+          # Smoke test in a pty: proves terminfo resolution (no TERMINFO env),
+          # wide-char rendering and basic usability on the actual runner OS.
+          rm -rf smoke && mkdir smoke && cd smoke
+          git init -q
+          git -c user.name=t -c user.email=t@example.com commit -qm "ci smoke" --allow-empty
+          ( sleep 2; printf 'q' ) | script -q /dev/null "$OLDPWD/dist/tig/tig" > smoke.out 2>&1
+          cat -v smoke.out | head -5
+          test -z "$(grep -a 'cannot initialize terminal type' smoke.out)"
+          test "$(grep -ac 'ci smoke' smoke.out)" -gt 0
           (cd dist/tig && zip -q "../tig-${VERSION}.zip" tig)
           ls -la dist/*.zip
 
