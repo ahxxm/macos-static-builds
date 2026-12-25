@@ -1,0 +1,123 @@
+name: Build cohere-metal (macos-arm64)
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      cohere_metal_ref:
+        description: "cohere-metal branch, tag, or commit"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  COHERE_METAL_REPO: https://github.com/BradleyFarquharson/cohere-metal.git
+
+jobs:
+  pins:
+    name: Resolve pins
+    runs-on: ubuntu-latest
+    outputs:
+      cohere_metal_ref: ${{ steps.resolve.outputs.cohere_metal_ref }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Resolve upstream ref
+        id: resolve
+        env:
+          COHERE_METAL_OVERRIDE: ${{ inputs.cohere_metal_ref }}
+        run: |
+          set -a; . ./versions.env; set +a
+          echo "cohere_metal_ref=${COHERE_METAL_OVERRIDE:-$COHERE_METAL_REF}" >> "$GITHUB_OUTPUT"
+
+  cohere-metal:
+    name: cohere-metal cli (macos-arm64)
+    needs: pins
+    # README: built and tested with Xcode 27.1 / Swift 6.4 on macOS 27.2.
+    # The xcode-27 image is arm64 macOS 27 with Xcode 27.1 default.
+    runs-on: xcode-27
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check runner and toolchain
+        run: |
+          test "$(uname -m)" = "arm64"
+          sw_vers
+          xcode-select -p
+          xcodebuild -version
+          swift --version
+          xcrun --show-sdk-version
+
+      - name: Clone cohere-metal
+        run: |
+          git clone --depth 1 "$COHERE_METAL_REPO" cohere-metal
+          cd cohere-metal
+          git fetch --depth 1 origin "${{ needs.pins.outputs.cohere_metal_ref }}"
+          git checkout FETCH_HEAD
+          git rev-parse HEAD
+
+      - name: Restore build directory
+        uses: actions/cache@v6
+        with:
+          path: cohere-metal/.build
+          key: cohere-metal-build-macos-arm64-${{ needs.pins.outputs.cohere_metal_ref }}-${{ hashFiles('.github/workflows/cohere-metal.yml') }}
+          restore-keys: |
+            cohere-metal-build-macos-arm64-${{ needs.pins.outputs.cohere_metal_ref }}-
+            cohere-metal-build-macos-arm64-
+
+      - name: Build cohere-metal
+        working-directory: cohere-metal
+        run: swift build -c release
+
+      # Bundle.module looks for the SwiftPM resource bundle next to the
+      # executable first; the .metal kernels must ship with the binary.
+      - name: Stage and verify cohere-metal
+        run: |
+          BIN="$(cd cohere-metal && swift build -c release --show-bin-path)"
+          ls -la "$BIN"
+          mkdir -p dist/cohere-metal
+          cp "$BIN/cohere-metal" dist/cohere-metal/cohere-metal
+          find "$BIN" -maxdepth 1 \( -name '*.resources' -o -name '*.bundle' \) -exec cp -R {} dist/cohere-metal/ \;
+          chmod +x dist/cohere-metal/cohere-metal
+          codesign --force --sign - dist/cohere-metal/cohere-metal
+          file dist/cohere-metal/cohere-metal
+          lipo -info dist/cohere-metal/cohere-metal
+          otool -L dist/cohere-metal/cohere-metal
+          if otool -L dist/cohere-metal/cohere-metal | grep '\.dylib' | grep -vE '/usr/lib/'; then
+            echo "FAIL: non-system dynamic library linked" >&2
+            exit 1
+          fi
+          test -f dist/cohere-metal/cohere-metal_CohereMetal.resources/Kernels.metal \
+            || find dist/cohere-metal -name 'Kernels.metal' | grep -q .
+          find dist/cohere-metal -maxdepth 2 | sort
+          SHA=$(git -C cohere-metal rev-parse --short=7 HEAD)
+          (cd dist/cohere-metal && zip -q -r "../cohere-metal-${SHA}.zip" .)
+          ls -la dist/*.zip
+
+      - name: Upload cohere-metal
+        uses: actions/upload-artifact@v7
+        with:
+          name: cohere-metal-macos-arm64
+          path: dist/cohere-metal-*.zip
+          if-no-files-found: error
+          compression-level: 0
+
+      # Upserts the zip into the release named for the current year.
+      - name: Publish to current-year release
+        if: ${{ github.event_name != 'pull_request' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          YEAR=$(date -u +%Y)
+          gh release view "$YEAR" >/dev/null 2>&1 || gh release create "$YEAR" --title "$YEAR" --generate-notes || true
+          gh release upload "$YEAR" dist/cohere-metal-*.zip --clobber
